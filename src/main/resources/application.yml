@@ -1,0 +1,30 @@
+# Configuración del microservicio administrador de Kafka. ${VARIABLE:valor} = variable de entorno o valor por defecto.
+server:
+  port: ${PORT:8083}
+  # Incluye el motivo (por ejemplo "El tópico ya existe") en las respuestas de error para el panel de administración.
+  error:
+    include-message: always
+spring:
+  application:
+    name: ms-andesstay-kafka-admin
+  # Solo se usa el cliente de administración (AdminClient). Por defecto apunta al cluster local
+  # de andesstay-infraestructura; en la nube KAFKA_BOOTSTRAP_SERVERS apunta a la IP privada del EC2.
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092,localhost:29093,localhost:29094}
+    admin:
+      client-id: ms-andesstay-kafka-admin
+      properties:
+        request.timeout.ms: 10000
+        default.api.timeout.ms: 15000
+# Token compartido con el BFF (header X-Internal-Token). Sin él, el servicio no arranca.
+internal:
+  token: ${INTERNAL_TOKEN:}
+# Reglas de administración:
+# - protected-topics: tópicos de negocio y sus DLT. Se pueden consultar y cambiar su configuración,
+#   pero no eliminar ni agregarles particiones (cambiaría el reparto por clave y el orden).
+# - managed-prefix: solo los tópicos con este prefijo se pueden crear y eliminar desde la API.
+andesstay:
+  kafka-admin:
+    managed-prefix: ${KAFKA_ADMIN_PREFIX:admin.}
+    protected-topics: ${KAFKA_PROTECTED_TOPICS:reservation-events,catalog-events,reservation-events.DLT,catalog-events.DLT}
+    timeout: ${KAFKA_ADMIN_TIMEOUT:15s}
