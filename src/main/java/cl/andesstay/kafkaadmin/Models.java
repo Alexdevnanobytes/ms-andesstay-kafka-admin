@@ -1,3 +1,8 @@
+// =====================================================================================================
+// Models · ms-andesstay-kafka-admin
+// ROL KAFKA: DTO DE LA API de administración. Entradas validadas antes de llegar a Kafka
+//            (nombre válido, 1-12 particiones, RF 1-3) y salidas que lee el panel del frontend.
+// =====================================================================================================
 package cl.andesstay.kafkaadmin;
 
 import jakarta.validation.constraints.Max;

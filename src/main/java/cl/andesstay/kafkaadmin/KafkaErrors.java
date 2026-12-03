@@ -1,3 +1,9 @@
+// =====================================================================================================
+// KafkaErrors · ms-andesstay-kafka-admin
+// ROL KAFKA: TRADUCCIÓN DE ERRORES. Convierte las excepciones del AdminClient en respuestas HTTP:
+//            404 no existe · 409 ya existe · 400 parámetros inválidos · 503 cluster no disponible ·
+//            502 cualquier otro error de Kafka.
+// =====================================================================================================
 package cl.andesstay.kafkaadmin;
 
 import org.apache.kafka.common.errors.*;
@@ -8,6 +14,9 @@ import org.springframework.web.server.ResponseStatusException;
 final class KafkaErrors {
     private KafkaErrors() { }
 
+    // -------------------------------------------------------------------------------------------------
+    // [TRADUCIR] Excepción de Kafka -> ResponseStatusException con código y mensaje claro.
+    // -------------------------------------------------------------------------------------------------
     static ResponseStatusException translate(Throwable cause) {
         if (cause instanceof UnknownTopicOrPartitionException)
             return new ResponseStatusException(HttpStatus.NOT_FOUND, "El tópico no existe");
