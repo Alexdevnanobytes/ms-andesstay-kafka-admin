@@ -33,7 +33,7 @@ El BFF expone exactamente las mismas rutas (`/api/kafka/...`); el frontend las l
 
 Solo en el BFF: `GET /api/kafka/events/{reservations|catalog}` devuelve los últimos eventos publicados y consumidos por ese microservicio (`[{at, direction, topic, partition, offset, key, eventId, eventType, outcome}]`).
 
-Errores (cuerpo `{status, error, message}`): 400 entrada inválida, 403 tópico protegido o sin prefijo `admin.`, 404 tópico o grupo inexistente, 409 tópico ya existe, 503 cluster no disponible.
+Errores (cuerpo `{status, error, message}`): 400 entrada inválida (incluye crear un tópico sin prefijo `admin.`), 403 eliminar o agregar particiones a un tópico protegido o sin prefijo `admin.`, 404 tópico o grupo inexistente, 409 tópico ya existe, 503 cluster no disponible.
 
 ## Variables de entorno
 

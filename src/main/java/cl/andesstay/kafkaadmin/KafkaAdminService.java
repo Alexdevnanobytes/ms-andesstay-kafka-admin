@@ -1,3 +1,13 @@
+// =====================================================================================================
+// KafkaAdminService · ms-andesstay-kafka-admin
+// ROL KAFKA: ADMINISTRACIÓN DEL CLUSTER con AdminClient (la API oficial de Kafka para administrar).
+// QUÉ HACE : cluster (brokers y controlador) · tópicos (listar, describir, crear, modificar config,
+//            agregar particiones, eliminar) · consumer groups (listar, offsets y lag por partición).
+// REGLAS   : solo se crean/eliminan tópicos "admin.*"; los de negocio, sus DLT y los internos (__*)
+//            están protegidos; solo se modifican configuraciones de una lista blanca.
+// NOTA     : cada llamada a AdminClient devuelve un KafkaFuture; await() espera con tiempo máximo y
+//            KafkaErrors traduce los errores de Kafka a códigos HTTP (404, 409, 400, 503...).
+// =====================================================================================================
 package cl.andesstay.kafkaadmin;
 
 import cl.andesstay.kafkaadmin.Models.*;
@@ -31,17 +41,28 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class KafkaAdminService {
     private static final Logger log = LoggerFactory.getLogger(KafkaAdminService.class);
+    // Lista blanca de configuraciones de tópico que la API muestra y permite modificar.
     /** Configuraciones que se muestran y que la API permite modificar. */
     static final List<String> EDITABLE_CONFIGS = List.of(TopicConfig.RETENTION_MS_CONFIG, TopicConfig.RETENTION_BYTES_CONFIG,
         TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, TopicConfig.MAX_MESSAGE_BYTES_CONFIG,
         TopicConfig.SEGMENT_MS_CONFIG);
 
-    private final AdminClient admin;
-    private final AdminProperties rules;
+    private final AdminClient admin;        // cliente de administración (bean de AdminClientConfig)
+    private final AdminProperties rules;    // prefijo administrado, tópicos protegidos y timeout
 
+    // -------------------------------------------------------------------------------------------------
+    // Constructor: Spring inyecta las dependencias.
+    // -------------------------------------------------------------------------------------------------
     public KafkaAdminService(AdminClient admin, AdminProperties rules) { this.admin = admin; this.rules = rules; }
 
-    // ---------------------------------------------------------------- cluster
+    // #################################################################################################
+    // BLOQUE 1 · CLUSTER
+    // #################################################################################################
+
+    // -------------------------------------------------------------------------------------------------
+    // [CLUSTER] Id del cluster y brokers, marcando cuál es el controlador.
+    // describeCluster() devuelve tres futuros: controlador, nodos e id.
+    // -------------------------------------------------------------------------------------------------
     public Cluster cluster() {
         DescribeClusterResult result = admin.describeCluster();
         Node controller = await(result.controller());
@@ -52,7 +73,14 @@ public class KafkaAdminService {
         return new Cluster(await(result.clusterId()), brokers);
     }
 
-    // ---------------------------------------------------------------- tópicos
+    // #################################################################################################
+    // BLOQUE 2 · TÓPICOS
+    // #################################################################################################
+
+    // -------------------------------------------------------------------------------------------------
+    // [LISTAR TÓPICOS] Nombre, particiones, factor de replicación, si es interno y si está protegido.
+    // listTopics() trae los nombres y describeTopics() el detalle de cada uno.
+    // -------------------------------------------------------------------------------------------------
     public List<TopicSummary> topics(boolean includeInternal) {
         Set<String> names = await(admin.listTopics(new ListTopicsOptions().listInternal(includeInternal)).names());
         return await(admin.describeTopics(names).allTopicNames()).values().stream()
@@ -62,6 +90,10 @@ public class KafkaAdminService {
             .toList();
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [DETALLE DE TÓPICO] Por partición: líder, réplicas, ISR y offsets inicial/final.
+    // Mensajes retenidos = suma de (offset final - offset inicial). Incluye la configuración editable.
+    // -------------------------------------------------------------------------------------------------
     public TopicDetail topic(String name) {
         TopicDescription description = await(admin.describeTopics(List.of(name)).allTopicNames()).get(name);
         List<TopicPartition> partitions = description.partitions().stream().map(p -> new TopicPartition(name, p.partition())).toList();
@@ -77,6 +109,10 @@ public class KafkaAdminService {
         return new TopicDetail(name, description.isInternal(), rules.isProtected(name), messages, info, configs(name));
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [CREAR TÓPICO] Solo con el prefijo administrado (admin.). Valida las configuraciones iniciales,
+    // lo crea con createTopics() y espera a que todos los brokers conozcan sus metadatos.
+    // -------------------------------------------------------------------------------------------------
     public TopicDetail create(CreateTopicRequest request) {
         if (!rules.isManaged(request.name()))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
@@ -90,6 +126,10 @@ public class KafkaAdminService {
         return awaitPropagation(request.name(), request.partitions());
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [MODIFICAR CONFIGURACIÓN] Ej. retention.ms. Usa incrementalAlterConfigs (SET): cambia solo las
+    // claves enviadas y deja el resto igual. No se tocan los tópicos internos de Kafka.
+    // -------------------------------------------------------------------------------------------------
     public TopicDetail updateConfigs(String name, UpdateConfigsRequest request) {
         TopicDescription description = await(admin.describeTopics(List.of(name)).allTopicNames()).get(name);
         if (description.isInternal()) throw forbidden("No se modifican tópicos internos de Kafka");
@@ -103,6 +143,10 @@ public class KafkaAdminService {
         return topic(name);
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [AGREGAR PARTICIONES] Solo en tópicos no protegidos. En los de negocio está prohibido: con más
+    // particiones cambia a qué partición va cada clave y se perdería el orden por reserva/unidad.
+    // -------------------------------------------------------------------------------------------------
     public TopicDetail addPartitions(String name, AddPartitionsRequest request) {
         if (rules.isProtected(name))
             throw forbidden("El tópico " + name + " está protegido: agregar particiones cambiaría el reparto por clave");
@@ -111,6 +155,9 @@ public class KafkaAdminService {
         return awaitPropagation(name, request.totalPartitions());
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [ELIMINAR TÓPICO] Solo tópicos admin.* que no estén protegidos.
+    // -------------------------------------------------------------------------------------------------
     public void delete(String name) {
         if (rules.isProtected(name) || !rules.isManaged(name))
             throw forbidden("Solo se pueden eliminar tópicos con el prefijo '" + rules.managedPrefix() + "'");
@@ -118,7 +165,13 @@ public class KafkaAdminService {
         log.info("Tópico eliminado {}", name);
     }
 
-    // ---------------------------------------------------------------- consumer groups
+    // #################################################################################################
+    // BLOQUE 3 · CONSUMER GROUPS
+    // #################################################################################################
+
+    // -------------------------------------------------------------------------------------------------
+    // [LISTAR GRUPOS] Id, estado (Stable, Empty, PreparingRebalance...), miembros y broker coordinador.
+    // -------------------------------------------------------------------------------------------------
     public List<GroupSummary> groups() {
         List<String> ids = await(admin.listConsumerGroups().all()).stream().map(ConsumerGroupListing::groupId).sorted().toList();
         if (ids.isEmpty()) return List.of();
@@ -129,21 +182,29 @@ public class KafkaAdminService {
             .toList();
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [DETALLE DE GRUPO Y LAG] Por cada partición: offset confirmado por el grupo, offset final del
+    // tópico y lag = final - confirmado (mensajes pendientes de procesar). Incluye miembros y asignación.
+    // -------------------------------------------------------------------------------------------------
     public GroupDetail group(String groupId) {
         ConsumerGroupDescription g = await(admin.describeConsumerGroups(List.of(groupId)).all()).get(groupId);
+        // Offsets confirmados (commit) por el grupo en cada partición.
         Map<TopicPartition, OffsetAndMetadata> committed =
             await(admin.listConsumerGroupOffsets(groupId).partitionsToOffsetAndMetadata());
         // Kafka no falla con un grupo desconocido: lo describe como DEAD, sin miembros ni offsets.
         if (g.state() == org.apache.kafka.common.ConsumerGroupState.DEAD && committed.isEmpty())
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "El consumer group no existe");
+        // Particiones a revisar: las que tienen commit + las asignadas a algún miembro (aunque aún no tengan commit).
         Set<TopicPartition> partitions = new HashSet<>(committed.keySet());
         g.members().forEach(m -> partitions.addAll(m.assignment().topicPartitions()));
+        // Offset final (log end offset) de cada partición.
         Map<TopicPartition, Long> ends = offsets(partitions, OffsetSpec.latest());
 
         List<GroupOffset> offsets = partitions.stream()
             .sorted(Comparator.comparing(TopicPartition::topic).thenComparingInt(TopicPartition::partition))
             .map(tp -> {
                 OffsetAndMetadata c = committed.get(tp);
+                // -1 = el grupo nunca confirmó en esta partición (todo lo que hay está pendiente).
                 long committedOffset = c == null ? -1 : c.offset();
                 long end = ends.getOrDefault(tp, 0L);
                 return new GroupOffset(tp.topic(), tp.partition(), committedOffset, end,
@@ -157,7 +218,13 @@ public class KafkaAdminService {
             members, offsets, offsets.stream().mapToLong(GroupOffset::lag).sum());
     }
 
-    // ---------------------------------------------------------------- utilidades
+    // #################################################################################################
+    // BLOQUE 4 · UTILIDADES INTERNAS
+    // #################################################################################################
+
+    // -------------------------------------------------------------------------------------------------
+    // [ESPERAR PROPAGACIÓN] Reintenta describir el tópico cada 200 ms (máx. ~3 s).
+    // -------------------------------------------------------------------------------------------------
     /**
      * Con varios brokers, los metadatos de un tópico recién creado (o de sus particiones nuevas) tardan
      * unos milisegundos en llegar a todos. Se reintenta la descripción hasta ~3 s antes de responder.
@@ -178,6 +245,9 @@ public class KafkaAdminService {
         return topic(name);
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [LEER CONFIGURACIÓN] Solo las claves de la lista blanca, con su valor efectivo.
+    // -------------------------------------------------------------------------------------------------
     private Map<String, String> configs(String topic) {
         ConfigResource resource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
         Config config = await(admin.describeConfigs(List.of(resource)).all()).get(resource);
@@ -189,6 +259,9 @@ public class KafkaAdminService {
         return result;
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [OFFSETS] listOffsets() para varias particiones a la vez (earliest = primero, latest = final).
+    // -------------------------------------------------------------------------------------------------
     private Map<TopicPartition, Long> offsets(Collection<TopicPartition> partitions, OffsetSpec spec) {
         if (partitions.isEmpty()) return Map.of();
         Map<TopicPartition, OffsetSpec> request = partitions.stream().collect(Collectors.toMap(tp -> tp, tp -> spec));
@@ -196,6 +269,10 @@ public class KafkaAdminService {
             .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().offset()));
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [VALIDAR CONFIGURACIÓN] Rechaza claves fuera de la lista blanca y un min.insync.replicas mayor que
+    // el factor de replicación (el tópico dejaría de aceptar escrituras con acks=all).
+    // -------------------------------------------------------------------------------------------------
     private void validateConfigKeys(Map<String, String> configs, int replicationFactor) {
         List<String> unknown = configs.keySet().stream().filter(k -> !EDITABLE_CONFIGS.contains(k)).sorted().toList();
         if (!unknown.isEmpty())
@@ -207,10 +284,17 @@ public class KafkaAdminService {
                 "min.insync.replicas debe ser un número entre 1 y el factor de replicación (" + replicationFactor + ")");
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [403] Atajo para operaciones prohibidas por las reglas de administración.
+    // -------------------------------------------------------------------------------------------------
     private static ResponseStatusException forbidden(String message) {
         return new ResponseStatusException(HttpStatus.FORBIDDEN, message);
     }
 
+    // -------------------------------------------------------------------------------------------------
+    // [ESPERAR RESULTADO] Bloquea hasta que el KafkaFuture termine, con el timeout configurado
+    // (KAFKA_ADMIN_TIMEOUT). Errores de Kafka -> KafkaErrors.translate(); timeout -> 503.
+    // -------------------------------------------------------------------------------------------------
     /** Espera un resultado del AdminClient con el tiempo máximo configurado. KafkaErrors traduce las fallas a HTTP. */
     private <T> T await(KafkaFuture<T> future) {
         try {
